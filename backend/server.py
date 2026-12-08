@@ -27,7 +27,7 @@ import numpy as np
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -87,7 +87,11 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="QuranApp Backend", lifespan=lifespan)
+# Dokumentasi API (/docs, /redoc, /openapi.json) hanya untuk development: API_DOCS=1 di .env.
+# Di server publik dimatikan, supaya peta lengkap API tidak dibagikan ke semua orang.
+_DOCS = os.getenv("API_DOCS") == "1"
+app = FastAPI(title="QuranApp Backend", lifespan=lifespan, docs_url="/docs" if _DOCS else None,
+              redoc_url="/redoc" if _DOCS else None, openapi_url="/openapi.json" if _DOCS else None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -143,6 +147,21 @@ async def catat_kunjungan(request: Request, call_next):
         raise
     kunjungan.catat(request, response.status_code, (time.perf_counter() - mulai) * 1000, ip_klien(request))
     return response
+
+
+# Alamat resmi website (dari ALLOWED_ORIGINS yang https), mis. temantahfidz.my.id
+HOST_RESMI = {o.strip().split("://", 1)[1].rstrip("/") for o in ALLOWED_ORIGINS if o.strip().startswith("https://")}
+
+
+@app.middleware("http")
+async def paksa_https(request: Request, call_next):
+    """Pengunjung yang membuka http:// (mis. link dari WhatsApp) dipindah ke https://, supaya kata sandi
+    tidak pernah terkirim tanpa enkripsi. Cloudflare memberi tahu lewat X-Forwarded-Proto."""
+    host = request.headers.get("host", "")
+    if request.headers.get("x-forwarded-proto") == "http" and host in HOST_RESMI:
+        url = str(request.url.replace(scheme="https", netloc=host))
+        return RedirectResponse(url, status_code=301 if request.method in ("GET", "HEAD") else 308)
+    return await call_next(request)
 
 
 def ip_klien(request: Request) -> str:
@@ -262,11 +281,15 @@ def kirim_ulang(body: EmailBody, request: Request):
 
 
 @app.post("/api/auth/daftar/verifikasi")
-def verifikasi(body: VerifikasiBody):
+def verifikasi(body: VerifikasiBody, request: Request):
     """Langkah 2: kode dari email benar → akun dibuat dan langsung masuk."""
+    ip = ip_klien(request)
+    if pembatas_login_ip.diblokir(ip):  # tebak-tebakan kode dari satu alamat
+        raise HTTPException(429, "Terlalu banyak percobaan. Coba lagi 10 menit lagi.")
     try:
         user = akun.verifikasi_daftar(body.email, body.kode)
     except akun.AkunError as e:
+        pembatas_login_ip.catat_gagal(ip)
         raise HTTPException(400, str(e)) from e
     return {"token": akun.buat_sesi(user["id"]), "user": user}
 
@@ -432,14 +455,24 @@ async def cek_tajwid(
     _user: dict = Depends(pengguna),
 ):
     """Body: audio mentah float32 mono 16 kHz (application/octet-stream)."""
-    body = await request.body()
-    if not body or len(body) % 4:
-        raise HTTPException(400, "Audio kosong atau formatnya salah")
-    wave = np.frombuffer(body, dtype=np.float32)
-    if len(wave) > MAX_SECONDS * SAMPLE_RATE:
-        raise HTTPException(413, f"Audio terlalu panjang (maks {MAX_SECONDS} detik)")
+    # Dicek sebelum membaca isi, supaya kiriman raksasa tidak sempat memenuhi memori server
     if checker is None:
         raise HTTPException(503, "Model tidak tersedia di server ini" if AI_SERVER else "Model masih dimuat")
+    maks_byte = MAX_SECONDS * SAMPLE_RATE * 4
+    try:
+        panjang = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        panjang = 0
+    if panjang > maks_byte:
+        raise HTTPException(413, f"Audio terlalu panjang (maks {MAX_SECONDS} detik)")
+    body = bytearray()
+    async for potongan in request.stream():
+        body += potongan
+        if len(body) > maks_byte:
+            raise HTTPException(413, f"Audio terlalu panjang (maks {MAX_SECONDS} detik)")
+    if not body or len(body) % 4:
+        raise HTTPException(400, "Audio kosong atau formatnya salah")
+    wave = np.frombuffer(bytes(body), dtype=np.float32)
 
     def run():
         with gpu_lock:

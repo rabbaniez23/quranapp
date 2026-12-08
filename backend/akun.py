@@ -312,22 +312,38 @@ def hapus_sesi(token: str):
 
 
 class PembatasPercobaan:
-    """Batasi tebak-tebakan kata sandi: maksimal `batas` gagal per username dalam `jendela` detik."""
+    """Batasi tebak-tebakan kata sandi: maksimal `batas` gagal per username dalam `jendela` detik.
+
+    Hanya kunci yang punya catatan gagal di dalam jendela waktu yang disimpan, dan catatan lama
+    dibersihkan berkala, supaya bot yang mencoba jutaan username/IP acak tidak bisa memenuhi memori."""
+
+    BERSIHKAN_SETIAP = 5000  # bersihkan catatan kedaluwarsa tiap sekian kunci baru
 
     def __init__(self, batas: int = 8, jendela: int = 600):
         self.batas, self.jendela = batas, jendela
         self.gagal: dict[str, list[float]] = {}
         self.lock = threading.Lock()
+        self._kunci_baru = 0
 
     def diblokir(self, kunci: str) -> bool:
         with self.lock:
             now = time.time()
-            self.gagal[kunci] = [t for t in self.gagal.get(kunci, []) if now - t < self.jendela]
-            return len(self.gagal[kunci]) >= self.batas
+            daftar = [t for t in self.gagal.get(kunci, ()) if now - t < self.jendela]
+            if daftar:
+                self.gagal[kunci] = daftar
+            else:
+                self.gagal.pop(kunci, None)
+            return len(daftar) >= self.batas
 
     def catat_gagal(self, kunci: str):
         with self.lock:
-            self.gagal.setdefault(kunci, []).append(time.time())
+            now = time.time()
+            if kunci not in self.gagal:
+                self._kunci_baru += 1
+                if self._kunci_baru >= self.BERSIHKAN_SETIAP:
+                    self._kunci_baru = 0
+                    self.gagal = {k: v for k, v in self.gagal.items() if v and now - v[-1] < self.jendela}
+            self.gagal.setdefault(kunci, []).append(now)
 
     def reset(self, kunci: str):
         with self.lock:
