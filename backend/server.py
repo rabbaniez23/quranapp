@@ -34,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 
 import akun
 import database
+import kunjungan
 import progres
 
 # Supaya log berhuruf Arab/emoji tidak error saat output dialihkan ke file (Windows cp1252)
@@ -130,6 +131,20 @@ async def header_keamanan(request: Request, call_next):
     return response
 
 
+@app.middleware("http")
+async def catat_kunjungan(request: Request, call_next):
+    """Catat kunjungan untuk dashboard server (lihat kunjungan.py). Tidak menyimpan IP."""
+    mulai = time.perf_counter()
+    request.state  # siapkan wadah state supaya user_id dari dependency `pengguna` terbaca di sini
+    try:
+        response = await call_next(request)
+    except Exception:
+        kunjungan.catat(request, 500, (time.perf_counter() - mulai) * 1000, ip_klien(request))
+        raise
+    kunjungan.catat(request, response.status_code, (time.perf_counter() - mulai) * 1000, ip_klien(request))
+    return response
+
+
 def ip_klien(request: Request) -> str:
     """IP pengunjung. Di server, semua permintaan datang dari cloudflared (127.0.0.1), jadi IP aslinya
     diambil dari header Cloudflare; header itu hanya dipercaya kalau permintaannya memang dari mesin ini."""
@@ -156,11 +171,12 @@ def _token(authorization: str | None) -> str | None:
     return None
 
 
-def pengguna(authorization: str | None = Header(default=None)) -> dict:
+def pengguna(request: Request, authorization: str | None = Header(default=None)) -> dict:
     """Dependency: pengguna yang sedang masuk (dari header Authorization: Bearer <token>)."""
     user = akun.pengguna_dari_token(_token(authorization))
     if user is None:
         raise HTTPException(401, "Silakan masuk dulu.")
+    request.state.user_id = user["id"]  # untuk pencatat kunjungan (hanya id, bukan token)
     return user
 
 
