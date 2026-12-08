@@ -1,0 +1,49 @@
+# Cek TemanTahfidz dari luar setiap 15 menit: situs hidup, dan pengaman HTTPS/CSP/dokumentasi API
+# tidak hilang tanpa sengaja setelah deploy. Kalau ada yang gagal, GitHub mengirim email ke pemilik repo.
+name: Pantau situs
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  cek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Cek situs dan pengaman
+        env:
+          SITUS: https://temantahfidz.my.id
+        run: |
+          gagal=0
+          lapor() { echo "::error::$1"; gagal=1; }
+          kode() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$1" || true; }
+
+          # Halaman utama (3x percobaan, supaya gangguan sesaat tidak dianggap mati)
+          for i in 1 2 3; do
+            k=$(kode "$SITUS/")
+            [ "$k" = 200 ] && break
+            sleep 20
+          done
+          [ "$k" = 200 ] && echo "OK  halaman utama" || lapor "Halaman utama menjawab $k (bukan 200)"
+
+          k=$(kode "$SITUS/api/auth/config")
+          [ "$k" = 200 ] && echo "OK  API" || lapor "API menjawab $k (bukan 200)"
+
+          header=$(curl -sI --max-time 20 "$SITUS/" | tr -d '\r' || true)
+          grep -qi '^content-security-policy:' <<<"$header" && echo "OK  CSP" || lapor "Header Content-Security-Policy hilang"
+          grep -qi '^strict-transport-security:' <<<"$header" && echo "OK  HSTS" || lapor "Header Strict-Transport-Security hilang"
+
+          lokasi=$(curl -sI --max-time 20 "http://${SITUS#https://}/login" | tr -d '\r' | awk 'tolower($1)=="location:" {print $2}' || true)
+          [ "$lokasi" = "$SITUS/login" ] && echo "OK  http dialihkan ke https" || lapor "http:// tidak dialihkan ke https:// (location: ${lokasi:-kosong})"
+
+          jenis=$(curl -s -o /dev/null -w '%{content_type}' --max-time 20 "$SITUS/openapi.json" || true)
+          case "$jenis" in
+            application/json*) lapor "Dokumentasi API (/openapi.json) terbuka untuk umum" ;;
+            *) echo "OK  dokumentasi API tertutup" ;;
+          esac
+
+          exit $gagal
