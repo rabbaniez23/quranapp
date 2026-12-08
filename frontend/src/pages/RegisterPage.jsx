@@ -4,6 +4,7 @@ import { User, AtSign, Mail, Lock, AlertCircle, KeyRound, MailCheck } from 'luci
 import Button from '../components/ui/Button';
 import AuthField from '../components/AuthField';
 import GoogleButton from '../components/GoogleButton';
+import Turnstile, { useTurnstileSiteKey } from '../components/Turnstile';
 import { useAuth } from '../context/AuthContext';
 import { kirimUlangKode } from '../services/authApi';
 
@@ -104,6 +105,9 @@ const RegisterPage = () => {
   const [emailTerkirim, setEmailTerkirim] = useState(null); // ada → langkah 2 (masukkan kode)
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const siteKey = useTurnstileSiteKey();
+  const [captcha, setCaptcha] = useState('');
+  const [versiCaptcha, setVersiCaptcha] = useState(0); // naik → kotak anti-bot dipasang ulang (token sekali pakai)
 
   const tujuan = location.state?.from?.pathname
     ? location.state.from.pathname + (location.state.from.search || '')
@@ -125,15 +129,18 @@ const RegisterPage = () => {
     e.preventDefault();
     if (!nama.trim() || !username || !email || !password || !ulang) return setError('Lengkapi semua isian.');
     if (Object.values(masalah).some(Boolean)) return setError('Periksa lagi isian yang ditandai merah.');
+    if (siteKey && !captcha) return setError('Tunggu sampai pemeriksaan anti-bot di bawah selesai.');
     setLoading(true);
     setError(null);
     try {
-      const hasil = await register(nama, usernameRapi, emailRapi, password, website);
+      const hasil = await register(nama, usernameRapi, emailRapi, password, website, captcha);
       setEmailTerkirim(hasil.email);
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
+      setCaptcha('');
+      setVersiCaptcha((v) => v + 1);
     }
   };
 
@@ -181,6 +188,7 @@ const RegisterPage = () => {
                 <label>Website <input type="text" name="website" tabIndex={-1} autoComplete="off"
                   value={website} onChange={(e) => setWebsite(e.target.value)} /></label>
               </div>
+              {siteKey && <Turnstile key={versiCaptcha} siteKey={siteKey} onToken={setCaptcha} />}
               <Button type="submit" loading={loading} className="w-full py-3.5 mt-2">Daftar Akun</Button>
               <p className="text-center text-xs text-slate-500">
                 Dengan mendaftar, kamu menyetujui <Link to="/ketentuan" className="text-slate-300 hover:text-emerald-400 underline underline-offset-2">Syarat &amp; Ketentuan</Link> dan <Link to="/privasi" className="text-slate-300 hover:text-emerald-400 underline underline-offset-2">Kebijakan Privasi</Link> kami.

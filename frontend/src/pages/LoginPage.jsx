@@ -4,7 +4,10 @@ import { BookOpen, User, Lock, AlertCircle } from 'lucide-react';
 import Button from '../components/ui/Button';
 import AuthField from '../components/AuthField';
 import GoogleButton from '../components/GoogleButton';
+import Turnstile, { useTurnstileSiteKey } from '../components/Turnstile';
 import { useAuth } from '../context/AuthContext';
+
+const CAPTCHA_SETELAH_GAGAL = 3; // sama dengan backend: kotak anti-bot muncul setelah 3x salah
 
 const LoginPage = () => {
   const { user, login, loginGoogle, serverError } = useAuth();
@@ -15,6 +18,12 @@ const LoginPage = () => {
   const [error, setError] = useState(serverError);
   const pesan = location.state?.pesan; // mis. setelah kata sandi diganti
   const [loading, setLoading] = useState(false);
+  const siteKey = useTurnstileSiteKey();
+  const [gagal, setGagal] = useState(0);
+  const [perluCaptcha, setPerluCaptcha] = useState(false); // server menjawab 428
+  const [captcha, setCaptcha] = useState('');
+  const [versiCaptcha, setVersiCaptcha] = useState(0); // naik → kotak anti-bot dipasang ulang (token sekali pakai)
+  const tampilCaptcha = Boolean(siteKey) && (perluCaptcha || gagal >= CAPTCHA_SETELAH_GAGAL);
 
   // Halaman yang tadi mau dibuka sebelum diminta masuk
   const tujuan = location.state?.from?.pathname
@@ -26,13 +35,20 @@ const LoginPage = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!username.trim() || !password) return setError('Isi username/email dan kata sandi.');
+    if (tampilCaptcha && !captcha) return setError('Tunggu sampai pemeriksaan anti-bot di bawah selesai.');
     setLoading(true);
     setError(null);
     try {
-      await login(username, password);
+      await login(username, password, tampilCaptcha ? captcha : '');
       navigate(tujuan, { replace: true });
     } catch (err) {
       setError(err.message);
+      if (err.status === 401) setGagal((g) => g + 1);
+      if (err.status === 428) setPerluCaptcha(true);
+      if (tampilCaptcha) {
+        setCaptcha('');
+        setVersiCaptcha((v) => v + 1);
+      }
     } finally {
       setLoading(false);
     }
@@ -81,6 +97,7 @@ const LoginPage = () => {
           <div className="text-right -mt-2">
             <Link to="/lupa-sandi" className="text-sm text-slate-400 hover:text-emerald-400">Lupa kata sandi?</Link>
           </div>
+          {tampilCaptcha && <Turnstile key={versiCaptcha} siteKey={siteKey} onToken={setCaptcha} />}
           <Button type="submit" loading={loading} className="w-full py-3.5">Masuk Sekarang</Button>
         </form>
 

@@ -21,6 +21,18 @@ from starlette.requests import Request
 
 DIR = os.getenv("HP_MONITOR_KUNJUNGAN_DIR") or os.path.expanduser("~/.local/share/hp-monitor/kunjungan")
 FILE = os.path.join(DIR, "tahfidz.jsonl")
+
+
+def _mode_file() -> int:
+    """Izin file catatan. Default 600 (hanya pemilik). Kalau website dan dashboard jalan sebagai user
+    berbeda yang satu grup, isi HP_MONITOR_KUNJUNGAN_MODE=640 supaya dashboard bisa membacanya."""
+    try:
+        return (int(os.getenv("HP_MONITOR_KUNJUNGAN_MODE") or "600", 8) & 0o660) | 0o600
+    except ValueError:
+        return 0o600
+
+
+MODE_FILE = _mode_file()
 MAX_FILE = 20 * 1024 * 1024  # pengaman kalau dashboard tidak mengambil file: berhenti menulis
 LEWATI = {"/api/health", "/api/auth/config"}  # panggilan rutin, tidak perlu dicatat
 BOT = re.compile(r"bot|crawl|spider|slurp|curl|wget|python-requests|httpx|go-http|headless|lighthouse|"
@@ -74,7 +86,7 @@ def _tulis(baris: str):
                 return
         except FileNotFoundError:
             pass
-        fd = os.open(FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, MODE_FILE)
         try:
             os.write(fd, baris.encode())
         finally:

@@ -17,15 +17,16 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 from dataclasses import asdict
 
 import numpy as np
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -36,6 +37,7 @@ import akun
 import database
 import kunjungan
 import progres
+import surel
 
 # Supaya log berhuruf Arab/emoji tidak error saat output dialihkan ke file (Windows cp1252)
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -99,19 +101,28 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization"],
 )
 
+# --- ANTI-BOT: Cloudflare Turnstile (kotak "Saya bukan robot") ---
+# Aktif kalau kedua kunci diisi di .env (dari dashboard Cloudflare → Turnstile). Kosong = tanpa anti-bot.
+TURNSTILE_SITE_KEY = os.getenv("TURNSTILE_SITE_KEY", "")
+TURNSTILE_SECRET_KEY = os.getenv("TURNSTILE_SECRET_KEY", "")
+TURNSTILE_AKTIF = bool(TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY)
+# Login: kotak anti-bot muncul setelah sekian kali salah sandi (per username / per IP)
+CAPTCHA_SETELAH_GAGAL, CAPTCHA_SETELAH_GAGAL_IP = 3, 10
+_TS = " https://challenges.cloudflare.com" if TURNSTILE_AKTIF else ""
+
 # --- HEADER KEAMANAN (untuk semua jawaban: halaman, file, dan API) ---
 # CSP: halaman hanya boleh memuat skrip/gaya/koneksi dari sumber yang memang dipakai website ini
-# (Google Sign-In, Google Fonts, API Al-Quran/hadits/jadwal sholat). blob: untuk AudioWorklet mikrofon.
+# (Google Sign-In, Google Fonts, API Al-Quran/hadits/jadwal sholat, Turnstile). blob: untuk AudioWorklet mikrofon.
 _CSP = "; ".join([
     "default-src 'self'",
-    "script-src 'self' blob: https://accounts.google.com/gsi/client",
+    "script-src 'self' blob: https://accounts.google.com/gsi/client" + _TS,
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com/gsi/style",
     "font-src 'self' https://fonts.gstatic.com",
     "img-src 'self' data: https:",
     "media-src 'self' blob: https:",
     "connect-src 'self' {ws} https://api.quran.com https://verses.quran.com https://equran.id "
-    "https://api.myquran.com https://hadis-api-id.vercel.app https://accounts.google.com/gsi/",
-    "frame-src https://accounts.google.com/gsi/",
+    "https://api.myquran.com https://hadis-api-id.vercel.app https://accounts.google.com/gsi/" + _TS,
+    "frame-src https://accounts.google.com/gsi/" + _TS,
     "frame-ancestors 'none'",  # tidak boleh dimuat di dalam iframe situs lain (clickjacking)
     "base-uri 'self'",
     "form-action 'self'",
@@ -151,6 +162,8 @@ async def catat_kunjungan(request: Request, call_next):
 
 # Alamat resmi website (dari ALLOWED_ORIGINS yang https), mis. temantahfidz.my.id
 HOST_RESMI = {o.strip().split("://", 1)[1].rstrip("/") for o in ALLOWED_ORIGINS if o.strip().startswith("https://")}
+# Alamat lengkap untuk tautan di email, mis. https://temantahfidz.my.id
+SITUS = next((o.strip().rstrip("/") for o in ALLOWED_ORIGINS if o.strip().startswith("https://")), "")
 
 
 @app.middleware("http")
@@ -174,13 +187,52 @@ def ip_klien(request: Request) -> str:
     return host
 
 
-pembatas_login = akun.PembatasPercobaan()                               # 8 gagal per username / 10 menit
-pembatas_login_ip = akun.PembatasPercobaan(batas=30, jendela=600)       # 30 gagal per IP / 10 menit
+# Salah sandi per username / per IP dalam 10 menit. Dengan Turnstile batasnya lebih longgar, karena
+# setelah 3 kali salah tiap percobaan harus lolos kotak anti-bot dulu (jadi orang iseng tidak mudah
+# mengunci akun orang lain dengan sengaja salah sandi berkali-kali).
+pembatas_login = akun.PembatasPercobaan(batas=20 if TURNSTILE_AKTIF else 8, jendela=600)
+pembatas_login_ip = akun.PembatasPercobaan(batas=100 if TURNSTILE_AKTIF else 30, jendela=600)
+# Sandi salah saat sudah masuk (ganti sandi, hapus akun), per akun
+pembatas_sandi_akun = akun.PembatasPercobaan(batas=8, jendela=600)
 # Kirim kode ke email (daftar & lupa kata sandi): per email, per IP, dan batas total website
 # (supaya website ini tidak bisa dipakai bot untuk membanjiri email orang)
 pembatas_kode_email = akun.PembatasPercobaan(batas=5, jendela=3600)
 pembatas_kode_ip = akun.PembatasPercobaan(batas=10, jendela=3600)
 pembatas_kode_semua = akun.PembatasPercobaan(batas=300, jendela=3600)
+
+_TURNSTILE_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+
+
+def periksa_turnstile(token: str) -> bool | None:
+    """Tanyakan ke Cloudflare apakah token kotak anti-bot ini asli dan belum dipakai.
+    True = lolos, False = palsu/kedaluwarsa/sudah dipakai, None = Cloudflare tidak bisa dihubungi."""
+    data = urllib.parse.urlencode({"secret": TURNSTILE_SECRET_KEY, "response": token}).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(_TURNSTILE_URL, data=data), timeout=8) as r:
+            hasil = json.load(r)
+    except (OSError, ValueError) as e:
+        print(f"⚠️  Turnstile tidak bisa dihubungi: {e!r}")
+        return None
+    if hasil.get("success"):
+        return True
+    kode = hasil.get("error-codes") or []
+    if "internal-error" in kode or any("secret" in k for k in kode):
+        print(f"⚠️  Turnstile menolak: {kode}")  # secret salah / gangguan di Cloudflare
+        return None
+    return False
+
+
+def wajib_turnstile(token: str):
+    """Hentikan permintaan yang belum lolos kotak anti-bot (428: frontend menampilkan kotaknya)."""
+    if not TURNSTILE_AKTIF:
+        return
+    if not token:
+        raise HTTPException(428, "Selesaikan dulu pemeriksaan anti-bot di bawah.")
+    hasil = periksa_turnstile(token)
+    if hasil is None:
+        raise HTTPException(503, "Pemeriksaan anti-bot sedang gangguan. Coba lagi sebentar.")
+    if not hasil:
+        raise HTTPException(428, "Pemeriksaan anti-bot gagal atau kedaluwarsa. Coba lagi.")
 
 
 # --- AKUN ---
@@ -188,6 +240,26 @@ def _token(authorization: str | None) -> str | None:
     if authorization and authorization.startswith("Bearer "):
         return authorization[7:]
     return None
+
+
+def _sesi_baru(user_id: int, request: Request) -> str:
+    """Token login baru; nama perangkatnya (mis. "Chrome · Android") untuk daftar perangkat di halaman Akun."""
+    return akun.buat_sesi(user_id, akun.ringkas_perangkat(request.headers.get("user-agent")))
+
+
+def _kirim_pemberitahuan_sandi(hasil: dict, perangkat: str):
+    try:
+        waktu = datetime.now(database.WIB).strftime("%d-%m-%Y %H:%M")
+        surel.kirim_pemberitahuan_sandi(hasil["email"], hasil["nama"], perangkat, waktu, SITUS)
+    except Exception as e:  # dijalankan setelah jawaban terkirim; gagal kirim email tidak boleh merusak apa pun
+        print(f"⚠️  Gagal kirim pemberitahuan ganti sandi: {e!r}")
+
+
+def _beri_tahu_sandi_diganti(background: BackgroundTasks, hasil: dict, request: Request):
+    """Email ke pemilik akun bahwa sandinya baru diganti (dikirim di latar belakang)."""
+    if hasil.get("email"):
+        background.add_task(_kirim_pemberitahuan_sandi, hasil,
+                            akun.ringkas_perangkat(request.headers.get("user-agent")))
 
 
 def pengguna(request: Request, authorization: str | None = Header(default=None)) -> dict:
@@ -205,6 +277,7 @@ class DaftarBody(BaseModel):
     email: str = Field(max_length=254)
     password: str = Field(max_length=200)
     website: str = Field(default="", max_length=200)  # jebakan bot: kolom tersembunyi, manusia tidak mengisinya
+    captcha: str = Field(default="", max_length=2048)  # token Turnstile
 
 
 class VerifikasiBody(BaseModel):
@@ -214,11 +287,13 @@ class VerifikasiBody(BaseModel):
 
 class EmailBody(BaseModel):
     email: str = Field(max_length=254)
+    captcha: str = Field(default="", max_length=2048)
 
 
 class MasukBody(BaseModel):
     username: str = Field(max_length=254)  # username atau email
     password: str = Field(max_length=200)
+    captcha: str = Field(default="", max_length=2048)
 
 
 class GoogleBody(BaseModel):
@@ -236,6 +311,15 @@ class HapusAkunBody(BaseModel):
     konfirmasi: str = Field(default="", max_length=40)
 
 
+class GantiSandiBody(BaseModel):
+    sandi_lama: str = Field(max_length=200)
+    sandi_baru: str = Field(max_length=200)
+
+
+class SesiBody(BaseModel):
+    id: str = Field(max_length=16)  # 16 huruf awal hash token, dari GET /api/auth/sesi
+
+
 def _boleh_kirim_kode(email: str, ip: str):
     email = email.strip().lower()
     if pembatas_kode_email.diblokir(email) or pembatas_kode_ip.diblokir(ip) or pembatas_kode_semua.diblokir("semua"):
@@ -247,8 +331,9 @@ def _boleh_kirim_kode(email: str, ip: str):
 
 @app.get("/api/auth/config")
 def auth_config():
-    """Pengaturan untuk halaman masuk/daftar (Client ID Google bukan rahasia)."""
-    return {"google_client_id": akun.GOOGLE_CLIENT_ID or None}
+    """Pengaturan untuk halaman masuk/daftar (Client ID Google dan site key Turnstile bukan rahasia)."""
+    return {"google_client_id": akun.GOOGLE_CLIENT_ID or None,
+            "turnstile_site_key": TURNSTILE_SITE_KEY if TURNSTILE_AKTIF else None}
 
 
 @app.post("/api/auth/daftar")
@@ -256,6 +341,7 @@ def daftar(body: DaftarBody, request: Request):
     """Langkah 1: data dicek, kode verifikasi dikirim ke email. Akun baru dibuat setelah kodenya benar."""
     if body.website:  # bot: pura-pura berhasil, tapi tidak ada yang dikirim/dibuat
         return {"email": body.email.strip().lower(), "perlu_verifikasi": True}
+    wajib_turnstile(body.captcha)
     _boleh_kirim_kode(body.email, ip_klien(request))
     try:
         email = akun.mulai_daftar(body.nama, body.username, body.email, body.password)
@@ -291,16 +377,16 @@ def verifikasi(body: VerifikasiBody, request: Request):
     except akun.AkunError as e:
         pembatas_login_ip.catat_gagal(ip)
         raise HTTPException(400, str(e)) from e
-    return {"token": akun.buat_sesi(user["id"]), "user": user}
+    return {"token": _sesi_baru(user["id"], request), "user": user}
 
 
 @app.post("/api/auth/google")
-def masuk_google(body: GoogleBody):
+def masuk_google(body: GoogleBody, request: Request):
     try:
         user = akun.masuk_google(body.credential)
     except akun.AkunError as e:
         raise HTTPException(400, str(e)) from e
-    return {"token": akun.buat_sesi(user["id"]), "user": user}
+    return {"token": _sesi_baru(user["id"], request), "user": user}
 
 
 @app.post("/api/auth/masuk")
@@ -308,13 +394,17 @@ def masuk(body: MasukBody, request: Request):
     kunci, ip = body.username.strip().lower(), ip_klien(request)
     if pembatas_login.diblokir(kunci) or pembatas_login_ip.diblokir(ip):
         raise HTTPException(429, "Terlalu banyak percobaan. Coba lagi 10 menit lagi.")
+    # Sudah beberapa kali salah: percobaan berikutnya harus lolos kotak anti-bot dulu
+    if (pembatas_login.jumlah(kunci) >= CAPTCHA_SETELAH_GAGAL
+            or pembatas_login_ip.jumlah(ip) >= CAPTCHA_SETELAH_GAGAL_IP):
+        wajib_turnstile(body.captcha)
     user = akun.masuk(body.username, body.password)
     if user is None:
         pembatas_login.catat_gagal(kunci)
         pembatas_login_ip.catat_gagal(ip)
         raise HTTPException(401, "Username/email atau kata sandi salah.")
     pembatas_login.reset(kunci)
-    return {"token": akun.buat_sesi(user["id"]), "user": user}
+    return {"token": _sesi_baru(user["id"], request), "user": user}
 
 
 @app.get("/api/auth/saya")
@@ -325,6 +415,7 @@ def saya(user: dict = Depends(pengguna)):
 @app.post("/api/auth/lupa-sandi")
 def lupa_sandi(body: EmailBody, request: Request):
     """Kirim kode ganti kata sandi. Jawabannya selalu sama, terdaftar atau tidak emailnya."""
+    wajib_turnstile(body.captcha)
     _boleh_kirim_kode(body.email, ip_klien(request))
     try:
         akun.minta_reset(body.email)
@@ -335,27 +426,65 @@ def lupa_sandi(body: EmailBody, request: Request):
 
 
 @app.post("/api/auth/lupa-sandi/ganti")
-def ganti_sandi(body: ResetBody, request: Request):
+def lupa_sandi_ganti(body: ResetBody, request: Request, background: BackgroundTasks):
     ip = ip_klien(request)
     if pembatas_login_ip.diblokir(ip):
         raise HTTPException(429, "Terlalu banyak percobaan. Coba lagi 10 menit lagi.")
     try:
-        akun.reset_sandi(body.email, body.kode, body.password)
+        hasil = akun.reset_sandi(body.email, body.kode, body.password)
     except akun.AkunError as e:
         pembatas_login_ip.catat_gagal(ip)
         raise HTTPException(400, str(e)) from e
+    _beri_tahu_sandi_diganti(background, hasil, request)
     return {"ok": True}
+
+
+@app.post("/api/auth/ganti-sandi")
+def ganti_sandi(body: GantiSandiBody, request: Request, background: BackgroundTasks,
+                user: dict = Depends(pengguna), authorization: str | None = Header(default=None)):
+    """Ganti kata sandi dari halaman Akun. Perangkat lain dikeluarkan, perangkat ini tetap masuk."""
+    kunci = f"ganti:{user['id']}"
+    if pembatas_sandi_akun.diblokir(kunci):
+        raise HTTPException(429, "Terlalu banyak percobaan. Coba lagi 10 menit lagi.")
+    try:
+        hasil = akun.ganti_sandi(user["id"], body.sandi_lama, body.sandi_baru, _token(authorization))
+    except akun.AkunError as e:
+        pembatas_sandi_akun.catat_gagal(kunci)
+        raise HTTPException(400, str(e)) from e
+    pembatas_sandi_akun.reset(kunci)
+    _beri_tahu_sandi_diganti(background, hasil, request)
+    return {"ok": True}
+
+
+@app.get("/api/auth/sesi")
+def daftar_sesi(user: dict = Depends(pengguna), authorization: str | None = Header(default=None)):
+    """Perangkat yang sedang masuk ke akun ini."""
+    return {"sesi": akun.daftar_sesi(user["id"], _token(authorization))}
+
+
+@app.post("/api/auth/sesi/keluar")
+def keluarkan_sesi(body: SesiBody, user: dict = Depends(pengguna),
+                   authorization: str | None = Header(default=None)):
+    if not akun.keluarkan_sesi(user["id"], body.id, _token(authorization)):
+        raise HTTPException(404, "Perangkat itu sudah keluar.")
+    return {"ok": True}
+
+
+@app.post("/api/auth/sesi/keluar-lain")
+def keluarkan_sesi_lain(user: dict = Depends(pengguna), authorization: str | None = Header(default=None)):
+    """Keluarkan semua perangkat lain (mis. lupa keluar di HP teman / komputer warnet)."""
+    return {"ok": True, "jumlah": akun.keluarkan_sesi_lain(user["id"], _token(authorization))}
 
 
 @app.post("/api/auth/hapus-akun")
 def hapus_akun(body: HapusAkunBody, user: dict = Depends(pengguna)):
     kunci = f"hapus:{user['id']}"
-    if pembatas_login.diblokir(kunci):
+    if pembatas_sandi_akun.diblokir(kunci):
         raise HTTPException(429, "Terlalu banyak percobaan. Coba lagi 10 menit lagi.")
     try:
         akun.hapus_akun(user["id"], body.password, body.konfirmasi)
     except akun.AkunError as e:
-        pembatas_login.catat_gagal(kunci)
+        pembatas_sandi_akun.catat_gagal(kunci)
         raise HTTPException(400, str(e)) from e
     putuskan_sesi_hafalan(user["id"])
     return {"ok": True}

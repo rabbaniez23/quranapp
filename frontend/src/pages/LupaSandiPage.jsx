@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Mail, KeyRound, Lock, AlertCircle, ShieldCheck } from 'lucide-react';
 import Button from '../components/ui/Button';
 import AuthField from '../components/AuthField';
+import Turnstile, { useTurnstileSiteKey } from '../components/Turnstile';
 import { gantiSandi, lupaSandi } from '../services/authApi';
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i;
@@ -17,21 +18,27 @@ const LupaSandiPage = () => {
   const [ulang, setUlang] = useState('');
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const siteKey = useTurnstileSiteKey();
+  const [captcha, setCaptcha] = useState('');
+  const [versiCaptcha, setVersiCaptcha] = useState(0); // naik → kotak anti-bot dipasang ulang (token sekali pakai)
 
   const kirimKode = async (e) => {
     e.preventDefault();
     const rapi = email.trim().toLowerCase();
     if (!EMAIL_RE.test(rapi)) return setError('Alamat email tidak valid.');
+    if (siteKey && !captcha) return setError('Tunggu sampai pemeriksaan anti-bot di bawah selesai.');
     setLoading(true);
     setError(null);
     try {
-      await lupaSandi(rapi);
+      await lupaSandi(rapi, captcha);
       setEmail(rapi);
       setTerkirim(true);
     } catch (err) {
       setError(err.message);
     } finally {
       setLoading(false);
+      setCaptcha('');
+      setVersiCaptcha((v) => v + 1);
     }
   };
 
@@ -76,6 +83,7 @@ const LupaSandiPage = () => {
           <form onSubmit={kirimKode} className="space-y-4" noValidate>
             <AuthField label="Email" icon={Mail} value={email} onChange={setEmail} placeholder="nama@email.com"
               autoComplete="email" inputMode="email" autoFocus />
+            {siteKey && <Turnstile key={versiCaptcha} siteKey={siteKey} onToken={setCaptcha} />}
             <Button type="submit" loading={loading} className="w-full py-3.5">Kirim Kode</Button>
           </form>
         ) : (

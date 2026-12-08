@@ -27,3 +27,7 @@ dist-ssr
 .env
 .env.*
 !.env.example
+
+# Salinan build lama/baru saat deploy di server
+dist.lama
+dist.baru

@@ -70,6 +70,19 @@ sessions = Table(
     Column("token_hash", String(64), primary_key=True),
     Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
     Column("kedaluwarsa", DateTime, nullable=False),
+    Column("dibuat", DateTime),         # kapan masuk (kosong untuk sesi lama)
+    Column("terakhir", DateTime),       # terakhir dipakai (diperbarui paling sering tiap 15 menit)
+    Column("perangkat", String(80)),    # mis. "Chrome · Android", untuk daftar perangkat di halaman Akun
+)
+
+# Kuota 24 jam untuk kode email: berapa kali dikirim dan berapa kali salah dimasukkan, per email
+# (pendaftaran) atau per akun (lupa kata sandi). Disimpan di database supaya tidak hilang saat restart.
+batas_kode = Table(
+    "batas_kode", metadata,
+    Column("kunci", String(270), primary_key=True),   # "daftar:<email>" / "reset:<user_id>"
+    Column("mulai", DateTime, nullable=False),        # awal jendela 24 jam
+    Column("kirim", SmallInteger, nullable=False, default=0),
+    Column("gagal", SmallInteger, nullable=False, default=0),
 )
 
 dim_ayat = Table(
@@ -155,17 +168,28 @@ def init_db(eng=None):
         ])
 
 
+# Kolom yang ditambahkan setelah tabelnya sudah ada di server (create_all tidak mengubah tabel lama)
+KOLOM_BARU = {
+    "users": (("email", "VARCHAR(254)"), ("google_sub", "VARCHAR(64)")),
+    "sessions": (("dibuat", "DATETIME"), ("terakhir", "DATETIME"), ("perangkat", "VARCHAR(80)")),
+}
+INDEKS_UNIK_BARU = {"users": ("email", "google_sub")}
+
+
 def _tambah_kolom_baru(eng):
-    """Database lama (sebelum ada email & Google): tambahkan kolom + indeksnya. create_all tidak mengubah tabel yang sudah ada."""
+    """Database lama: tambahkan kolom + indeks yang belum ada (semua boleh kosong, jadi data lama aman)."""
     insp = inspect(eng)
-    kolom = {c["name"] for c in insp.get_columns("users")}
-    indeks = {i["name"] for i in insp.get_indexes("users")}
     with eng.begin() as conn:
-        for nama, tipe in (("email", "VARCHAR(254)"), ("google_sub", "VARCHAR(64)")):
-            if nama not in kolom:
-                conn.execute(text(f"ALTER TABLE users ADD COLUMN {nama} {tipe} NULL"))
-            if f"users_{nama}" not in indeks:
-                conn.execute(text(f"CREATE UNIQUE INDEX users_{nama} ON users ({nama})"))
+        for tabel, daftar in KOLOM_BARU.items():
+            kolom = {c["name"] for c in insp.get_columns(tabel)}
+            for nama, tipe in daftar:
+                if nama not in kolom:
+                    conn.execute(text(f"ALTER TABLE {tabel} ADD COLUMN {nama} {tipe} NULL"))
+        for tabel, daftar in INDEKS_UNIK_BARU.items():
+            indeks = {i["name"] for i in insp.get_indexes(tabel)}
+            for nama in daftar:
+                if f"{tabel}_{nama}" not in indeks:
+                    conn.execute(text(f"CREATE UNIQUE INDEX {tabel}_{nama} ON {tabel} ({nama})"))
 
 
 def utc_now() -> datetime:

@@ -26,6 +26,11 @@ KODE_MENIT = 15          # kode verifikasi berlaku sekian menit
 KODE_MAKS_SALAH = 5      # kode salah sebanyak ini → harus daftar ulang
 KIRIM_ULANG_DETIK = 60   # jeda minimal kirim ulang kode
 KIRIM_MAKS = 5           # kirim kode maksimal sekian kali per pendaftaran
+# Kuota 24 jam per email (daftar) / per akun (lupa sandi), tersimpan di database (tabel batas_kode).
+# Dengan 10 kode salah per hari, menebak kode 6 angka butuh rata-rata ratusan tahun.
+KUOTA_KIRIM_HARIAN = 10
+KUOTA_GAGAL_HARIAN = 10
+SESI_DIPERBARUI_DETIK = 900  # "terakhir dipakai" sesi ditulis paling sering tiap 15 menit
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 
 
@@ -63,6 +68,48 @@ def _rapikan_email(email: str) -> str:
     return email.strip().lower()
 
 
+# --- Kuota 24 jam untuk kode email (tetap berlaku walau server restart) ---
+def _baris_kuota(conn, kunci: str, now):
+    row = conn.execute(select(db.batas_kode).where(db.batas_kode.c.kunci == kunci)).first()
+    if row is not None and (now - row.mulai).total_seconds() >= 86400:
+        return None  # jendela 24 jam sudah lewat: dihitung dari nol lagi
+    return row
+
+
+def _kuota_habis(conn, kunci: str, jenis: str, now) -> bool:
+    """jenis "kirim" / "gagal". True kalau kuota 24 jam untuk kunci ini sudah habis."""
+    row = _baris_kuota(conn, kunci, now)
+    batas = KUOTA_KIRIM_HARIAN if jenis == "kirim" else KUOTA_GAGAL_HARIAN
+    return row is not None and getattr(row, jenis) >= batas
+
+
+def _pakai_kuota(conn, kunci: str, jenis: str, now):
+    """Catat satu kode dikirim / satu kode salah."""
+    row = _baris_kuota(conn, kunci, now)
+    if row is None:
+        conn.execute(delete(db.batas_kode).where(db.batas_kode.c.kunci == kunci))
+        conn.execute(insert(db.batas_kode).values(
+            kunci=kunci, mulai=now, kirim=int(jenis == "kirim"), gagal=int(jenis == "gagal")))
+    else:
+        conn.execute(update(db.batas_kode).where(db.batas_kode.c.kunci == kunci).values(
+            {jenis: getattr(row, jenis) + 1}))
+
+
+# --- Perangkat (untuk daftar perangkat yang sedang masuk) ---
+_BROWSER = ((r"Edg/|EdgA/|EdgiOS/", "Edge"), (r"OPR/|Opera", "Opera"), (r"SamsungBrowser", "Samsung Internet"),
+            (r"Firefox/|FxiOS", "Firefox"), (r"Chrome/|CriOS", "Chrome"), (r"Safari/", "Safari"))
+_SISTEM = ((r"Android", "Android"), (r"iPhone|iPad|iPod", "iPhone/iPad"), (r"Windows", "Windows"),
+           (r"CrOS", "ChromeOS"), (r"Mac OS X|Macintosh", "Mac"), (r"Linux", "Linux"))
+
+
+def ringkas_perangkat(user_agent: str | None) -> str:
+    """'Mozilla/5.0 (Linux; Android 14; ...) Chrome/...' → 'Chrome · Android'."""
+    ua = user_agent or ""
+    browser = next((nama for pola, nama in _BROWSER if re.search(pola, ua)), "Browser")
+    sistem = next((nama for pola, nama in _SISTEM if re.search(pola, ua)), "")
+    return f"{browser} · {sistem}" if sistem else browser
+
+
 # --- Daftar: isi data → kode dikirim ke email → kode benar → akun dibuat ---
 def _cek_data_baru(nama: str, username: str, email: str, password: str) -> tuple[str, str, str]:
     nama = " ".join(nama.split())
@@ -97,6 +144,9 @@ def mulai_daftar(nama: str, username: str, email: str, password: str) -> str:
     kode, kode_hash = _kode_baru()
     now = db.utc_now()
     with db.engine.begin() as conn:
+        if _kuota_habis(conn, f"daftar:{email}", "kirim", now) or _kuota_habis(conn, f"daftar:{email}", "gagal", now):
+            raise AkunError("Sudah terlalu sering meminta kode untuk email ini. Coba lagi besok.")
+        _pakai_kuota(conn, f"daftar:{email}", "kirim", now)
         conn.execute(delete(db.pendaftaran).where(
             or_(db.pendaftaran.c.email == email, db.pendaftaran.c.kedaluwarsa < now)))
         conn.execute(insert(db.pendaftaran).values(
@@ -115,8 +165,9 @@ def kirim_ulang_kode(email: str):
             raise AkunError("Pendaftaran tidak ditemukan atau sudah kedaluwarsa. Silakan daftar ulang.")
         if (now - p.dikirim).total_seconds() < KIRIM_ULANG_DETIK:
             raise AkunError("Tunggu sebentar sebelum minta kode lagi.")
-        if p.jumlah_kirim >= KIRIM_MAKS:
+        if p.jumlah_kirim >= KIRIM_MAKS or _kuota_habis(conn, f"daftar:{email}", "kirim", now):
             raise AkunError("Sudah terlalu sering minta kode. Silakan daftar ulang nanti.")
+        _pakai_kuota(conn, f"daftar:{email}", "kirim", now)
         kode, kode_hash = _kode_baru()
         conn.execute(update(db.pendaftaran).where(db.pendaftaran.c.id == p.id).values(
             kode_hash=kode_hash, percobaan=0, jumlah_kirim=p.jumlah_kirim + 1, dikirim=now,
@@ -133,7 +184,10 @@ def verifikasi_daftar(email: str, kode: str) -> dict:
         p = conn.execute(select(db.pendaftaran).where(db.pendaftaran.c.email == email)).first()
         if p is None or p.kedaluwarsa < now:
             raise AkunError("Kode sudah kedaluwarsa. Silakan daftar ulang.")
+        if _kuota_habis(conn, f"daftar:{email}", "gagal", now):
+            raise AkunError("Terlalu banyak kode salah untuk email ini. Coba lagi besok.")
         if not hmac.compare_digest(_token_hash(kode), p.kode_hash):
+            _pakai_kuota(conn, f"daftar:{email}", "gagal", now)
             if p.percobaan + 1 >= KODE_MAKS_SALAH:
                 conn.execute(delete(db.pendaftaran).where(db.pendaftaran.c.id == p.id))
             else:
@@ -171,6 +225,9 @@ def minta_reset(email: str):
         lama = conn.execute(select(db.reset_sandi).where(db.reset_sandi.c.user_id == user.id)).first()
         if lama is not None and (now - lama.dikirim).total_seconds() < KIRIM_ULANG_DETIK:
             return  # baru saja dikirim; kode lama masih berlaku
+        if _kuota_habis(conn, f"reset:{user.id}", "kirim", now):
+            return  # kuota harian habis: diam saja (jawaban tetap sama, supaya tidak membocorkan email terdaftar)
+        _pakai_kuota(conn, f"reset:{user.id}", "kirim", now)
         kode, kode_hash = _kode_baru()
         conn.execute(delete(db.reset_sandi).where(db.reset_sandi.c.user_id == user.id))
         conn.execute(insert(db.reset_sandi).values(
@@ -179,8 +236,9 @@ def minta_reset(email: str):
     surel.kirim_kode(email, user.nama, kode, KODE_MENIT, jenis="reset")
 
 
-def reset_sandi(email: str, kode: str, password_baru: str):
-    """Kode benar → kata sandi diganti dan semua sesi login lama dikeluarkan."""
+def reset_sandi(email: str, kode: str, password_baru: str) -> dict:
+    """Kode benar → kata sandi diganti dan semua sesi login lama dikeluarkan.
+    Hasil: nama & email pemilik akun (untuk email pemberitahuan)."""
     if not 8 <= len(password_baru) <= 128:
         raise AkunError("Kata sandi minimal 8 karakter.")
     email = _rapikan_email(email)
@@ -191,7 +249,10 @@ def reset_sandi(email: str, kode: str, password_baru: str):
         r = user and conn.execute(select(db.reset_sandi).where(db.reset_sandi.c.user_id == user.id)).first()
         if not r or r.kedaluwarsa < now:
             raise salah
+        if _kuota_habis(conn, f"reset:{user.id}", "gagal", now):
+            raise salah  # pesan sama, supaya tidak membocorkan apakah email ini terdaftar
         if not hmac.compare_digest(_token_hash(kode.strip()), r.kode_hash):
+            _pakai_kuota(conn, f"reset:{user.id}", "gagal", now)
             if r.percobaan + 1 >= KODE_MAKS_SALAH:
                 conn.execute(delete(db.reset_sandi).where(db.reset_sandi.c.user_id == user.id))
             else:
@@ -206,6 +267,33 @@ def reset_sandi(email: str, kode: str, password_baru: str):
             ok = True
     if not ok:  # di luar transaksi, supaya hitungan percobaan tetap tersimpan
         raise salah
+    return {"nama": user.nama, "email": user.email}
+
+
+# --- Ganti kata sandi saat sedang masuk (dari halaman Akun) ---
+def ganti_sandi(user_id: int, sandi_lama: str, sandi_baru: str, token_sekarang: str | None) -> dict:
+    """Sandi lama benar → diganti; perangkat lain dikeluarkan, perangkat ini tetap masuk.
+    Hasil: nama & email (untuk email pemberitahuan)."""
+    if not 8 <= len(sandi_baru) <= 128:
+        raise AkunError("Kata sandi baru minimal 8 karakter.")
+    with db.engine.connect() as conn:
+        user = conn.execute(select(db.users).where(db.users.c.id == user_id)).first()
+    if user is None:
+        raise AkunError("Akun tidak ditemukan.")
+    if user.password_hash == "!":
+        raise AkunError("Akun ini belum punya kata sandi. Buat dulu lewat kode email.")
+    if not _verify_password(sandi_lama, user.password_hash):
+        raise AkunError("Kata sandi lama salah.")
+    if sandi_baru == sandi_lama:
+        raise AkunError("Kata sandi baru harus berbeda dari yang lama.")
+    with db.engine.begin() as conn:
+        conn.execute(update(db.users).where(db.users.c.id == user_id).values(password_hash=_hash_password(sandi_baru)))
+        lain = db.sessions.c.user_id == user_id
+        if token_sekarang:
+            lain = lain & (db.sessions.c.token_hash != _token_hash(token_sekarang))
+        conn.execute(delete(db.sessions).where(lain))
+        conn.execute(delete(db.reset_sandi).where(db.reset_sandi.c.user_id == user_id))
+    return {"nama": user.nama, "email": user.email}
 
 
 # --- Hapus akun (hak pengguna menurut UU PDP) ---
@@ -224,6 +312,8 @@ def hapus_akun(user_id: int, password: str = "", konfirmasi: str = ""):
     with db.engine.begin() as conn:
         for tabel in (db.murojaah_kata, db.murojaah_ayat, db.murojaah_sesi, db.sessions, db.reset_sandi):
             conn.execute(delete(tabel).where(tabel.c.user_id == user_id))
+        kunci = [f"reset:{user_id}"] + ([f"daftar:{user.email}"] if user.email else [])
+        conn.execute(delete(db.batas_kode).where(db.batas_kode.c.kunci.in_(kunci)))
         conn.execute(delete(db.users).where(db.users.c.id == user_id))
 
 
@@ -284,31 +374,75 @@ def masuk_google(credential: str) -> dict:
     return _public(row)
 
 
-def buat_sesi(user_id: int) -> str:
+def buat_sesi(user_id: int, perangkat: str = "") -> str:
     token = secrets.token_urlsafe(32)
     now = db.utc_now()
     with db.engine.begin() as conn:
+        # Bersih-bersih sekalian: sesi kedaluwarsa dan kuota kode yang sudah lewat 2 hari
         conn.execute(delete(db.sessions).where(db.sessions.c.kedaluwarsa < now))
+        conn.execute(delete(db.batas_kode).where(db.batas_kode.c.mulai < now - timedelta(days=2)))
         conn.execute(insert(db.sessions).values(
-            token_hash=_token_hash(token), user_id=user_id, kedaluwarsa=now + timedelta(days=SESSION_DAYS)))
+            token_hash=_token_hash(token), user_id=user_id, kedaluwarsa=now + timedelta(days=SESSION_DAYS),
+            dibuat=now, terakhir=now, perangkat=(perangkat or "")[:80] or None))
     return token
 
 
 def pengguna_dari_token(token: str | None) -> dict | None:
     if not token:
         return None
+    th, now = _token_hash(token), db.utc_now()
     with db.engine.connect() as conn:
         row = conn.execute(
-            select(db.users)
+            select(db.users, db.sessions.c.terakhir)
             .join(db.sessions, db.sessions.c.user_id == db.users.c.id)
-            .where(db.sessions.c.token_hash == _token_hash(token), db.sessions.c.kedaluwarsa > db.utc_now())
+            .where(db.sessions.c.token_hash == th, db.sessions.c.kedaluwarsa > now)
         ).first()
-    return _public(row) if row else None
+    if row is None:
+        return None
+    if row.terakhir is None or (now - row.terakhir).total_seconds() > SESI_DIPERBARUI_DETIK:
+        with db.engine.begin() as conn:
+            conn.execute(update(db.sessions).where(db.sessions.c.token_hash == th).values(terakhir=now))
+    return _public(row)
 
 
 def hapus_sesi(token: str):
     with db.engine.begin() as conn:
         conn.execute(delete(db.sessions).where(db.sessions.c.token_hash == _token_hash(token)))
+
+
+def _iso(waktu) -> str | None:
+    return waktu.isoformat(timespec="seconds") + "Z" if waktu else None  # disimpan dalam UTC
+
+
+def daftar_sesi(user_id: int, token_sekarang: str | None) -> list[dict]:
+    """Perangkat yang sedang masuk ke akun ini (perangkat ini paling atas, lalu yang terakhir aktif)."""
+    th = _token_hash(token_sekarang) if token_sekarang else ""
+    with db.engine.connect() as conn:
+        rows = conn.execute(select(db.sessions).where(
+            db.sessions.c.user_id == user_id, db.sessions.c.kedaluwarsa > db.utc_now())).all()
+    rows = sorted(rows, key=lambda r: (r.token_hash != th, -((r.terakhir or r.dibuat or r.kedaluwarsa).timestamp())))
+    return [{"id": r.token_hash[:16], "perangkat": r.perangkat or "Perangkat lama", "dibuat": _iso(r.dibuat),
+             "terakhir": _iso(r.terakhir or r.dibuat), "ini": r.token_hash == th} for r in rows]
+
+
+def keluarkan_sesi(user_id: int, sesi_id: str, token_sekarang: str | None) -> int:
+    """Keluarkan satu perangkat (id = 16 huruf awal hash token, dari daftar_sesi). Perangkat ini tidak bisa."""
+    if not re.fullmatch(r"[0-9a-f]{16}", sesi_id):
+        return 0
+    syarat = (db.sessions.c.user_id == user_id) & db.sessions.c.token_hash.startswith(sesi_id, autoescape=True)
+    if token_sekarang:
+        syarat = syarat & (db.sessions.c.token_hash != _token_hash(token_sekarang))
+    with db.engine.begin() as conn:
+        return conn.execute(delete(db.sessions).where(syarat)).rowcount
+
+
+def keluarkan_sesi_lain(user_id: int, token_sekarang: str | None) -> int:
+    """Keluarkan semua perangkat lain; perangkat ini tetap masuk."""
+    syarat = db.sessions.c.user_id == user_id
+    if token_sekarang:
+        syarat = syarat & (db.sessions.c.token_hash != _token_hash(token_sekarang))
+    with db.engine.begin() as conn:
+        return conn.execute(delete(db.sessions).where(syarat)).rowcount
 
 
 class PembatasPercobaan:
@@ -325,7 +459,8 @@ class PembatasPercobaan:
         self.lock = threading.Lock()
         self._kunci_baru = 0
 
-    def diblokir(self, kunci: str) -> bool:
+    def jumlah(self, kunci: str) -> int:
+        """Berapa kali gagal dalam jendela waktu ini."""
         with self.lock:
             now = time.time()
             daftar = [t for t in self.gagal.get(kunci, ()) if now - t < self.jendela]
@@ -333,7 +468,10 @@ class PembatasPercobaan:
                 self.gagal[kunci] = daftar
             else:
                 self.gagal.pop(kunci, None)
-            return len(daftar) >= self.batas
+            return len(daftar)
+
+    def diblokir(self, kunci: str) -> bool:
+        return self.jumlah(kunci) >= self.batas
 
     def catat_gagal(self, kunci: str):
         with self.lock:

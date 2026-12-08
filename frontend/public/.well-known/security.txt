@@ -1,0 +1,7 @@
+# Menemukan celah keamanan di TemanTahfidz? Terima kasih sudah peduli.
+# Kirim laporan ke email di bawah (jangan dibuka ke publik dulu). Kami usahakan membalas secepatnya.
+# Found a security issue in TemanTahfidz? Please report it privately to the address below.
+Contact: mailto:temantahfidz0@gmail.com
+Expires: 2027-12-09T00:00:00.000Z
+Preferred-Languages: id, en
+Canonical: https://temantahfidz.my.id/.well-known/security.txt

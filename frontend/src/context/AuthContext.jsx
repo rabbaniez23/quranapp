@@ -47,12 +47,13 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const login = useCallback(
-    (username, password) => authApi.masuk(username, password).then(terima),
+    (username, password, captcha) => authApi.masuk(username, password, captcha).then(terima),
     [terima]
   );
   // Daftar 2 langkah: register() mengirim kode ke email, verifyRegister() membuat akun dan langsung masuk
   const register = useCallback(
-    (nama, username, email, password, website) => authApi.daftar(nama, username, email, password, website),
+    (nama, username, email, password, website, captcha) =>
+      authApi.daftar(nama, username, email, password, website, captcha),
     []
   );
   const verifyRegister = useCallback(
