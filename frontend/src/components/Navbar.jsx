@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { BookOpen, LayoutDashboard, Menu, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import TombolInstall from './TombolInstall';
 
 // Bagian-bagian landing page (alamat /#id, digulir oleh LandingPage)
 const BAGIAN = [
@@ -68,7 +69,7 @@ const Navbar = () => {
               <Link key={b.id} to={{ pathname: '/', hash: `#${b.id}` }} className="hover:text-white transition-colors">{b.label}</Link>
             ))}
           </div>
-          <div className="hidden lg:flex items-center gap-3">{tombolAkun(false)}</div>
+          <div className="hidden lg:flex items-center gap-3"><TombolInstall />{tombolAkun(false)}</div>
 
           {/* HP: tombol menu */}
           <button onClick={() => setMenuHp((v) => !v)} aria-label={menuHp ? 'Tutup menu' : 'Buka menu'} aria-expanded={menuHp}
@@ -87,6 +88,7 @@ const Navbar = () => {
                 className="py-3 px-2 text-base text-slate-200 border-b border-white/5 last:border-0">{b.label}</Link>
             ))}
           </div>
+          <TombolInstall className="w-full mt-4" onSelesai={() => setMenuHp(false)} />
           <div className="flex gap-3 mt-4">{tombolAkun(true)}</div>
         </div>
       )}

@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { BookOpen, LogOut, Menu, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { MENU, initials } from './menu';
+import TombolInstall from '../TombolInstall';
 
 const NavItems = ({ onNavigate }) => {
   const location = useLocation();
@@ -82,6 +83,7 @@ const AppLayout = () => {
       <aside className="hidden lg:flex fixed inset-y-0 left-0 z-40 w-64 flex-col bg-slate-950/70 backdrop-blur-xl border-r border-white/5 px-4 py-6">
         <div className="px-2 mb-8"><Logo /></div>
         <div className="flex-1 overflow-y-auto"><NavItems /></div>
+        <TombolInstall className="w-full mb-3" />
         <UserCard user={user} onLogout={handleLogout} />
       </aside>
 
@@ -108,6 +110,7 @@ const AppLayout = () => {
               </button>
             </div>
             <div className="flex-1 overflow-y-auto"><NavItems onNavigate={closeDrawer} /></div>
+            <TombolInstall className="w-full mb-3" onSelesai={closeDrawer} />
             <UserCard user={user} onLogout={handleLogout} />
           </div>
         </div>

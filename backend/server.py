@@ -567,6 +567,10 @@ async def teruskan_ke_ai(ws: WebSocket):
 
 
 # --- FRONTEND (harus paling akhir, karena menangkap semua alamat lain) ---
+# File PWA yang menentukan versi aplikasi: selalu dicek ulang ke server (juga oleh Cloudflare),
+# supaya versi baru langsung sampai ke aplikasi yang sudah di-install.
+TANPA_CACHE = {"Cache-Control": "no-cache"}
+
 if os.path.isdir(FRONTEND_DIST):
     app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIST, "assets")), name="assets")
 
@@ -576,9 +580,14 @@ if os.path.isdir(FRONTEND_DIST):
             raise HTTPException(404, "Tidak ditemukan")
         file = os.path.realpath(os.path.join(FRONTEND_DIST, path))
         if file.startswith(FRONTEND_DIST + os.sep) and os.path.isfile(file):
+            nama = os.path.basename(file)
+            if nama == "manifest.webmanifest":
+                return FileResponse(file, media_type="application/manifest+json", headers=TANPA_CACHE)
+            if nama in ("sw.js", "index.html") or nama.startswith("workbox-"):
+                return FileResponse(file, headers=TANPA_CACHE)
             return FileResponse(file)
         # Alamat halaman React (/login, /progres, ...) diarahkan ke index.html
-        return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
+        return FileResponse(os.path.join(FRONTEND_DIST, "index.html"), headers=TANPA_CACHE)
 
 
 if __name__ == "__main__":
