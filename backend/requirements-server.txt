@@ -1,0 +1,18 @@
+# Paket untuk server website (hp-server) yang model AI-nya ada di komputer lain (AI_SERVER di .env).
+# Tanpa torch/transformers/librosa: jauh lebih kecil, dan lebih sedikit library yang bisa punya celah.
+# Komputer AI (ai_worker.py) dan development lokal tetap memakai requirements.txt.
+#
+# Pasang:  python3 -m venv .venv && .venv/bin/python -m pip install -r requirements-server.txt
+# Versi dikunci supaya server tidak berubah diam-diam; naikkan versi dengan sengaja lalu uji dulu.
+fastapi==0.161.1
+starlette==1.9.0
+pydantic==2.14.1
+uvicorn[standard]==0.54.0
+websockets==17.3          # meneruskan cek hafalan ke komputer AI
+numpy==2.5.4
+SQLAlchemy==2.1.6
+PyMySQL==1.2.3
+cryptography==50.0.2      # dibutuhkan PyMySQL untuk login MySQL 8 / MariaDB
+python-dotenv==1.2.4
+google-auth==2.62.0       # verifikasi tombol "Masuk dengan Google"
+requests==2.34.2          # dipakai google-auth untuk mengambil kunci publik Google
