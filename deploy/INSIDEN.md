@@ -14,12 +14,15 @@ Baca sekali sekarang supaya saat panik tidak perlu berpikir dari nol.
 
 Catat jam berapa kamu tahu, dan simpan bukti (salin log, screenshot) **sebelum** mengubah apa pun.
 
+Perintah di bawah untuk website yang sudah jalan sebagai user `temantahfidz` (`deploy/pisah-akun.sh`).
+Sebelum dipisah: `systemctl --user stop|start quranapp`, folder `~/apps/quranapp`, backup di `~/backup/quranapp`.
+
 1. **Hentikan kebocoran.** Kalau server dicurigai diambil alih, matikan website dulu:
-   `systemctl --user stop quranapp` (pengunjung melihat error, tapi data tidak bisa diambil lewat web).
-2. **Keluarkan semua sesi** (dari folder `backend`):
-   `.venv/bin/python darurat.py keluarkan-semua`
-   Kalau hanya satu akun yang dibobol: `darurat.py kunci <username>`.
-3. **Ganti semua rahasia** di `backend/.env`, lalu restart:
+   `sudo systemctl stop temantahfidz` (pengunjung melihat error, tapi data tidak bisa diambil lewat web).
+2. **Keluarkan semua sesi**:
+   `sudo -u temantahfidz /srv/temantahfidz/backend/.venv/bin/python /srv/temantahfidz/backend/darurat.py keluarkan-semua`
+   Kalau hanya satu akun yang dibobol: `... darurat.py kunci <username>`.
+3. **Ganti semua rahasia** di `/srv/temantahfidz/backend/.env` (`sudo nano ...`), lalu restart:
    - sandi database: `sudo mariadb -e "ALTER USER 'quranapp'@'localhost' IDENTIFIED BY '<sandi baru>'"`, lalu ubah `DATABASE_URL`
    - Sandi Aplikasi Gmail (`SMTP_PASSWORD`): cabut di myaccount.google.com/apppasswords, buat yang baru
    - `AI_KUNCI` (sama di server dan komputer AI): `python3 -c "import secrets;print(secrets.token_hex(24))"`
@@ -50,14 +53,15 @@ Contoh email ke pengguna:
 
 ## Memulihkan dari backup
 
-Backup harian ada di server (`~/backup/quranapp/*.sql.gz`, 14 hari) dan salinan terenkripsinya di laptop
-(`%USERPROFILE%\Backup\TemanTahfidz\*.sql.gz.gpg`, 90 hari).
+Backup harian ada di server (`/var/backups/temantahfidz/*.sql.gz`, 14 hari, hanya bisa dibaca dengan sudo)
+dan salinan terenkripsinya di laptop (`%USERPROFILE%\Backup\TemanTahfidz\*.sql.gz.gpg`, 90 hari).
 
 ```bash
 # Dari backup di server
-systemctl --user stop quranapp
-zcat ~/backup/quranapp/quranapp-YYYYMMDD-HHMM.sql.gz | sudo mariadb quranapp
-systemctl --user start quranapp
+sudo ls -t /var/backups/temantahfidz/          # pilih file yang mau dipulihkan
+sudo systemctl stop temantahfidz
+sudo zcat /var/backups/temantahfidz/quranapp-YYYYMMDD-HHMM.sql.gz | sudo mariadb quranapp
+sudo systemctl start temantahfidz
 
 # Dari salinan terenkripsi (di laptop, Git Bash; butuh kunci rahasia backup yang sudah di-import)
 gpg --decrypt quranapp-YYYYMMDD-HHMM.sql.gz.gpg > pulih.sql.gz
@@ -72,9 +76,9 @@ dengan isi backup (data setelah jam backup hilang).
 Backup yang tidak pernah dicoba dipulihkan belum tentu bisa dipakai.
 
 ```bash
-B=$(ls -t ~/backup/quranapp/*.sql.gz | head -1)
+B=$(sudo sh -c 'ls -t /var/backups/temantahfidz/*.sql.gz | head -1')
 sudo mariadb -e "CREATE DATABASE uji_pulih"
-zcat "$B" | sudo mariadb uji_pulih
+sudo zcat "$B" | sudo mariadb uji_pulih
 sudo mariadb uji_pulih -e "SELECT COUNT(*) AS akun FROM users; SELECT COUNT(*) AS murojaah FROM murojaah_sesi"
 sudo mariadb quranapp  -e "SELECT COUNT(*) AS akun FROM users; SELECT COUNT(*) AS murojaah FROM murojaah_sesi"
 sudo mariadb -e "DROP DATABASE uji_pulih"
