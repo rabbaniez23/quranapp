@@ -1,0 +1,10 @@
+# Jalankan temantahfidz-backup.service setiap hari jam 02.30 (kalau server mati saat itu, dijalankan begitu menyala)
+[Unit]
+Description=TemanTahfidz - jadwal backup harian
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

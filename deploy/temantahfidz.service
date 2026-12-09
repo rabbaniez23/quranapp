@@ -1,0 +1,53 @@
+# TemanTahfidz sebagai user Linux sendiri (tanpa sudo/docker), dengan pembatasan systemd.
+# Dipasang oleh deploy/pisah-akun.sh. Kode di /srv/temantahfidz (milik admin, hanya bisa dibaca di sini),
+# .env hanya bisa dibaca user temantahfidz. Cek tingkat pembatasan: systemd-analyze security temantahfidz
+[Unit]
+Description=TemanTahfidz - backend + website
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+User=temantahfidz
+Group=temantahfidz
+SupplementaryGroups=kunjungan
+WorkingDirectory=/srv/temantahfidz/backend
+ExecStart=/srv/temantahfidz/backend/.venv/bin/python server.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Catatan kunjungan untuk dashboard server (folder bersama milik admin, grup kunjungan)
+Environment=HP_MONITOR_KUNJUNGAN_DIR=/var/lib/hp-monitor-kunjungan
+Environment=HP_MONITOR_KUNJUNGAN_MODE=644
+
+# --- Pembatasan: kalau website ini kebobolan, penyerang terkurung di sini ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=-/var/lib/hp-monitor-kunjungan
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0027
+MemoryMax=1G
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

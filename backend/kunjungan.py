@@ -24,10 +24,12 @@ FILE = os.path.join(DIR, "tahfidz.jsonl")
 
 
 def _mode_file() -> int:
-    """Izin file catatan. Default 600 (hanya pemilik). Kalau website dan dashboard jalan sebagai user
-    berbeda yang satu grup, isi HP_MONITOR_KUNJUNGAN_MODE=640 supaya dashboard bisa membacanya."""
+    """Izin file catatan. Default 600 (hanya pemilik). Kalau website dan dashboard jalan sebagai user Linux
+    berbeda, folder bersamanya dibatasi untuk pemilik + grup (3770: grup boleh menulis, tapi file hanya
+    bisa dihapus pemiliknya atau pemilik folder), dan file ini diberi HP_MONITOR_KUNJUNGAN_MODE=644
+    supaya pemilik folder (dashboard) bisa membacanya."""
     try:
-        return (int(os.getenv("HP_MONITOR_KUNJUNGAN_MODE") or "600", 8) & 0o660) | 0o600
+        return (int(os.getenv("HP_MONITOR_KUNJUNGAN_MODE") or "600", 8) & 0o664) | 0o600
     except ValueError:
         return 0o600
 
@@ -88,6 +90,12 @@ def _tulis(baris: str):
             pass
         fd = os.open(FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, MODE_FILE)
         try:
+            # os.open memotong izin dengan umask proses (mis. UMask=0027 di service): tegaskan lagi
+            if MODE_FILE & 0o066 and os.fstat(fd).st_mode & 0o777 != MODE_FILE:
+                try:
+                    os.fchmod(fd, MODE_FILE)
+                except OSError:
+                    pass  # file milik user lain: tetap ditulis apa adanya
             os.write(fd, baris.encode())
         finally:
             os.close(fd)

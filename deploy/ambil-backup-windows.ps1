@@ -11,7 +11,8 @@ Hasil dan catatan: %USERPROFILE%\Backup\TemanTahfidz (ambil-backup.log)
 #>
 param(
     [string]$Server = "hp-server",
-    [string]$Sumber = "backup/quranapp/terenkripsi",
+    # Kosong = otomatis: folder user temantahfidz kalau sudah dipisah, kalau belum folder lama di home
+    [string]$Sumber = "",
     [string]$Tujuan = (Join-Path $env:USERPROFILE "Backup\TemanTahfidz"),
     [int]$SimpanHari = 90,
     [switch]$Pasang
@@ -39,6 +40,11 @@ function Write-BackupLog([string]$pesan) {
 }
 
 try {
+    if (-not $Sumber) {
+        $cari = 'for d in /var/backups/temantahfidz-terenkripsi backup/quranapp/terenkripsi; do test -d $d && echo $d && break; done'
+        $Sumber = "$(& ssh -o BatchMode=yes -o ConnectTimeout=15 $Server $cari)".Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $Sumber) { throw "folder backup terenkripsi tidak ditemukan di $Server" }
+    }
     $daftar = & ssh -o BatchMode=yes -o ConnectTimeout=15 $Server "ls -1 $Sumber"
     if ($LASTEXITCODE -ne 0) { throw "tidak bisa membaca daftar backup di $Server (ssh kode $LASTEXITCODE)" }
     $baru = 0
