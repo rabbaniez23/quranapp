@@ -12,8 +12,10 @@ Jalankan (dari folder backend):
     .venv\\Scripts\\python ai_worker.py
     .venv\\Scripts\\pythonw ai_worker.py --log ai_worker.log   (tanpa jendela, untuk Task Scheduler)
 """
+import glob
 import hmac
 import os
+import socket
 import sys
 import threading
 import time
@@ -32,13 +34,60 @@ from fastapi import FastAPI, Header, HTTPException, WebSocket  # noqa: E402
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-from hafalan_ws import layani_hafalan  # noqa: E402
-from tajwid import TajwidChecker  # noqa: E402
+
+def _model_tersimpan() -> bool:
+    """Model Muaalem sudah ada lengkap di cache Hugging Face komputer ini?"""
+    hub = os.getenv("HF_HUB_CACHE") or os.path.join(
+        os.getenv("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface"), "hub")
+    return bool(glob.glob(os.path.join(hub, "models--obadx--muaalem-model-v3_2", "snapshots", "*", "model.safetensors")))
+
+
+# Model sudah tersimpan: jangan bertanya ke huggingface.co tiap menyala. Setelah laptop bangun dari
+# sleep internet sering belum siap, dan tiap file dicoba ulang 5 kali sebelum memakai salinan lokal.
+# Harus diatur sebelum transformers diimpor. Belum tersimpan: diunduh seperti biasa.
+# (HF_HUB_OFFLINE=0 di .env untuk memaksa memeriksa versi baru.)
+if _model_tersimpan():
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 AI_KUNCI = os.getenv("AI_KUNCI", "")
 HOST = os.getenv("AI_HOST", "127.0.0.1")
 PORT = int(os.getenv("AI_PORT", "8020"))
 SAVE_RECORDINGS = os.getenv("SIMPAN_REKAMAN") == "1"
+
+
+def _jam() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def tunggu_alamat_siap():
+    """Tunggu sampai HOST:PORT bisa dipakai, BARU model dimuat.
+
+    Setelah laptop bangun dari sleep, IP Tailscale sering belum ada. Dulu model (±1 menit kerja berat)
+    dimuat dulu, lalu gagal memakai alamatnya, keluar, dan diulang Task Scheduler semenit kemudian.
+    """
+    menunggu = False
+    while True:
+        try:
+            with socket.socket(socket.AF_INET6 if ":" in HOST else socket.AF_INET) as s:
+                s.bind((HOST, PORT))
+            if menunggu:
+                print(f"▶️ {HOST}:{PORT} sudah siap ({_jam()})")
+            return
+        except OSError as err:
+            if not menunggu:
+                print(f"⏸️ Menunggu {HOST}:{PORT} bisa dipakai ({err.strerror or err}); dicek tiap 5 detik ({_jam()})")
+                menunggu = True
+            time.sleep(5)
+
+
+# Menunggu sebelum PyTorch/model diimpor, supaya selama menunggu hampir tidak memakai RAM.
+if __name__ == "__main__":
+    if not AI_KUNCI:
+        sys.exit("AI_KUNCI belum diisi di .env")
+    tunggu_alamat_siap()
+
+from hafalan_ws import layani_hafalan  # noqa: E402
+from tajwid import TajwidChecker  # noqa: E402
 
 checker: TajwidChecker | None = None
 gpu_lock = threading.Lock()  # satu GPU, jadi proses satu per satu
@@ -52,10 +101,12 @@ def kunci_cocok(kunci: str | None) -> bool:
 async def lifespan(_app: FastAPI):
     global checker
     t = time.time()
-    print(f"⏳ Memuat model tajwid... ({time.strftime('%Y-%m-%d %H:%M:%S')})")
+    lokal = " dari salinan lokal" if os.getenv("HF_HUB_OFFLINE") == "1" else ""
+    print(f"⏳ Memuat model tajwid{lokal}... ({_jam()})")
     checker = TajwidChecker()
     print(f"✅ Server AI siap di {checker.device.upper()} ({time.time() - t:.0f} detik), http://{HOST}:{PORT}")
     yield
+    print(f"⏹️ Server AI berhenti ({_jam()})")
 
 
 app = FastAPI(title="QuranApp AI", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -88,6 +139,4 @@ async def ws_ai(ws: WebSocket):
 
 
 if __name__ == "__main__":
-    if not AI_KUNCI:
-        sys.exit("AI_KUNCI belum diisi di .env")
     uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
